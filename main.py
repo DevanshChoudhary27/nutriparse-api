@@ -2,13 +2,14 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import List, Literal, Optional
 from groq import Groq
 import pandas as pd
 import requests
 import json
 import re
 import os
+import threading
 
 from rule_engine import normalize_nutrition, evaluate_profile_rules
 
@@ -16,7 +17,6 @@ load_dotenv()
 
 app = FastAPI(title="Ingredient Intelligence API")
 
-# Allow your friend's Flutter app (mobile or web) to connect
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -25,18 +25,74 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize the Groq client (automatically reads GROQ_API_KEY from environment variables)
-groq_client = Groq()
-GROQ_MODEL = "openai/gpt-oss-120b"  #
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+_groq_client: Optional[Groq] = None
+_db_lock = threading.Lock()
+_http_session = requests.Session()
+_http_session.headers.update({"User-Agent": "NutriParse-India/1.0"})
 
-# 1. Load your local Indian FMCG CSV into memory
-df = pd.read_csv("indian_fmcg_products.csv", dtype={"code": str})
+
+def get_groq_client() -> Groq:
+    global _groq_client
+    api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="GROQ_API_KEY not found in environment variables",
+        )
+    if _groq_client is None:
+        _groq_client = Groq(api_key=api_key)
+    return _groq_client
+
+
+# 1. Load local Indian FMCG CSV into memory
+df = pd.read_csv("indian_fmcg_products.csv", dtype={"code": str}).fillna("")
 df["code"] = df["code"].str.strip()
 
-# 2. Load your external ingredient knowledge base
+# 2. Load external ingredient knowledge base + optional writable AI cache
 INGREDIENTS_FILE = "ingredients.json"
+CACHE_FILE = os.environ.get("AI_INGREDIENT_CACHE_FILE", "/tmp/ai_ingredients_cache.json")
+
 with open(INGREDIENTS_FILE, "r", encoding="utf-8") as f:
-    INGREDIENT_DB = json.load(f)
+    INGREDIENT_DB: List[dict] = json.load(f)
+
+
+def _load_writable_cache_into_db() -> None:
+    try:
+        if os.path.exists(CACHE_FILE):
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if isinstance(cached, list):
+                existing_ids = {item.get("id") for item in INGREDIENT_DB}
+                for entry in cached:
+                    if isinstance(entry, dict) and entry.get("id") not in existing_ids:
+                        INGREDIENT_DB.append(entry)
+                        existing_ids.add(entry.get("id"))
+    except Exception as exc:
+        print(f"[AI Cache Load Warning] {exc}")
+
+
+_load_writable_cache_into_db()
+
+
+def _save_to_writable_cache(entry: dict) -> None:
+    try:
+        cache_dir = os.path.dirname(CACHE_FILE)
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+        existing: List[dict] = []
+        if os.path.exists(CACHE_FILE):
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, list):
+                    existing = loaded
+        if not any(item.get("id") == entry.get("id") for item in existing):
+            existing.append(entry)
+            with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(existing, f, indent=2, ensure_ascii=False)
+    except Exception as exc:
+        # Read-only or ephemeral filesystem: keep in-memory cache
+        print(f"[AI Cache Write Skipped] {exc}")
 
 
 # 3. Shared Data Contracts
@@ -54,6 +110,24 @@ class IngredientSchema(BaseModel):
     source_url: str
     last_verified: str
     evidence_status: str
+
+
+class LLMIngredientPayload(BaseModel):
+    is_valid_ingredient: bool
+    not_found_message: str
+    id: str
+    canonical_name: str
+    aliases: List[str]
+    additive_code: str
+    category: str
+    common_name: str
+    function: str
+    safety_note: str
+    conditions_or_limits: str
+    source_title: str
+    source_url: str
+    last_verified: str
+    evidence_status: Literal["ai_generated"]
 
 
 class ProductResponse(BaseModel):
@@ -102,21 +176,54 @@ class FullAnalysisRequest(BaseModel):
 
 
 def analyze_text(raw_text: str) -> List[dict]:
-    """Scans raw ingredient text against all aliases in ingredients.json"""
+    """Scans raw ingredient text against all aliases in INGREDIENT_DB."""
+    if not raw_text:
+        return []
     raw_lower = raw_text.lower()
     detected = []
-    for item in INGREDIENT_DB:
-        if any(re.search(rf"\b{re.escape(alias)}\b", raw_lower) for alias in item["aliases"]):
+    with _db_lock:
+        snapshot = list(INGREDIENT_DB)
+    for item in snapshot:
+        aliases = [
+            a.strip().lower()
+            for a in item.get("aliases", [])
+            if isinstance(a, str) and a.strip()
+        ]
+        if any(re.search(rf"\b{re.escape(alias)}\b", raw_lower) for alias in aliases):
             detected.append(item)
     return detected
 
 
+def _find_in_local_db(clean_query: str) -> Optional[dict]:
+    with _db_lock:
+        for item in INGREDIENT_DB:
+            aliases_lower = [
+                a.strip().lower()
+                for a in item.get("aliases", [])
+                if isinstance(a, str)
+            ]
+            if (
+                clean_query == str(item.get("id", "")).lower()
+                or clean_query == str(item.get("canonical_name", "")).lower()
+                or clean_query == str(item.get("additive_code", "")).lower()
+                or clean_query in aliases_lower
+            ):
+                return item
+    return None
+
+
 def extract_off_nutrition(nutriments: dict) -> dict:
-    """Extracts standard per-100g nutrients from Open Food Facts nutriments JSON"""
+    """Extracts standard per-100g nutrients from Open Food Facts nutriments JSON."""
+    if not isinstance(nutriments, dict):
+        nutriments = {}
+
     def safe_float(key: str) -> Optional[float]:
         val = nutriments.get(key)
         try:
-            return float(val) if val is not None and val != "" else None
+            if val is None or val == "":
+                return None
+            num = float(val)
+            return None if pd.isna(num) else num
         except (ValueError, TypeError):
             return None
 
@@ -159,6 +266,101 @@ def _strict_json_schema(model_cls: type[BaseModel]) -> dict:
     return schema
 
 
+def _extract_json_object(raw_content: str) -> str:
+    text = (raw_content or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+
+def _call_groq_for_ingredient(raw_query: str, clean_query: str) -> LLMIngredientPayload:
+    client = get_groq_client()
+
+    prompt = f"""
+You are a food science and FSSAI regulatory assistant for an Indian FMCG ingredient scanner app.
+Evaluate the user query: "{raw_query}" (normalized: "{clean_query}").
+
+Decide if "{raw_query}" is a real packaged food ingredient, food additive, INS/E-code, or common food/culinary ingredient.
+- If it is NOT a valid or identifiable food ingredient/additive (e.g., random gibberish, non-food object, or unclear text):
+  Set "is_valid_ingredient": false.
+  Set "not_found_message" to a clear, helpful message saying no ingredient info was found for "{raw_query}" and asking the user to check the spelling or INS/E-code.
+  Still fill all required string/list fields with clean empty/placeholder strings (e.g., "" or "N/A", "aliases": [], "evidence_status": "ai_generated").
+- If it IS a valid food ingredient or additive:
+  Set "is_valid_ingredient": true.
+  Set "not_found_message": "".
+  Set "id": lowercase snake_case version of canonical_name (e.g., "xanthan_gum").
+  Set "canonical_name": clear ingredient name.
+  Set "aliases": list of lowercase variations, INS code, E-code if applicable, and "{clean_query}".
+  Set "additive_code": INS or E-code if applicable (e.g., "INS 415 / E415"), otherwise "N/A".
+  Set "category": ingredient or additive category.
+  Set "common_name": plain-English description of what it is.
+  Set "function": role in packaged food.
+  Set "safety_note": concise, objective health/safety summary in plain English.
+  Set "conditions_or_limits": FSSAI, ICMR, WHO, or Codex guidance/limits if applicable, or "General food use".
+  Set "source_title": reference FSSAI, Codex Alimentarius, or ICMR where applicable.
+  Set "source_url": "" if not verified.
+  Set "last_verified": "2026-12-02".
+  Set "evidence_status": "ai_generated".
+""".strip()
+
+    messages = [
+        {
+            "role": "system",
+            "content": "Respond strictly with a single valid JSON object matching the requested fields.",
+        },
+        {
+            "role": "user",
+            "content": prompt,
+        },
+    ]
+
+    try:
+        completion = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "llm_ingredient_payload",
+                    "strict": True,
+                    "schema": _strict_json_schema(LLMIngredientPayload),
+                },
+            },
+            temperature=0.2,
+        )
+        content = completion.choices[0].message.content or ""
+        return LLMIngredientPayload.model_validate_json(_extract_json_object(content))
+    except Exception as schema_err:
+        print(f"[Groq strict json_schema fallback] {schema_err}")
+        completion = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            response_format={"type": "json_object"},
+            temperature=0.2,
+        )
+        content = completion.choices[0].message.content or ""
+        return LLMIngredientPayload.model_validate_json(_extract_json_object(content))
+
+
+def _fetch_off_product(barcode: str, api_v2: bool = False) -> Optional[dict]:
+    version = "v2" if api_v2 else "v0"
+    url = f"[https://world.openfoodfacts.org/api/](https://world.openfoodfacts.org/api/){version}/product/{barcode}.json"
+    try:
+        response = _http_session.get(url, timeout=5)
+        if response.status_code == 200:
+            data = response.json()
+            if data.get("status") == 1 and isinstance(data.get("product"), dict):
+                return data["product"]
+    except Exception:
+        return None
+    return None
+
+
 @app.get("/")
 def read_root():
     return {
@@ -166,51 +368,46 @@ def read_root():
         "service": "Ingredient Intelligence API",
         "local_indian_products_loaded": len(df),
         "known_ingredients_loaded": len(INGREDIENT_DB),
-        "interactive_docs": "http://127.0.0.1:8000/docs"
+        "docs_path": "/docs",
     }
 
 
 @app.get("/scan/{barcode}", response_model=ProductResponse)
 def scan_barcode(barcode: str):
     clean_code = barcode.strip()
+    if not clean_code:
+        raise HTTPException(status_code=400, detail="Barcode cannot be empty")
 
-    # TIER 1: Search local 8,706 Indian products CSV first
+    # TIER 1: Local Indian FMCG CSV
     match = df[df["code"] == clean_code]
-
     if not match.empty:
         product = match.iloc[0]
-        raw_text = str(product.get("ingredients_text", ""))
+        raw_text = str(product.get("ingredients_text") or "")
         return {
             "barcode": clean_code,
-            "product_name": str(product.get("product_name", "Unknown Product")),
-            "brands": str(product.get("brands", "Unknown Brand")),
+            "product_name": str(product.get("product_name") or "Unknown Product"),
+            "brands": str(product.get("brands") or "Unknown Brand"),
             "data_source": "Local Indian FMCG Database",
             "raw_ingredients": raw_text,
-            "analyzed_ingredients": analyze_text(raw_text)
+            "analyzed_ingredients": analyze_text(raw_text),
         }
 
-    # TIER 2: Fallback to live Open Food Facts API if not in local CSV
-    url = f"https://world.openfoodfacts.org/api/v0/product/{clean_code}.json"
-    response = requests.get(url, timeout=5)
-
-    if response.status_code == 200:
-        data = response.json()
-        if data.get("status") == 1:
-            prod = data.get("product", {})
-            raw_text = prod.get("ingredients_text", "")
-            return {
-                "barcode": clean_code,
-                "product_name": prod.get("product_name", "Unknown Product"),
-                "brands": prod.get("brands", "Unknown Brand"),
-                "data_source": "Open Food Facts Live API",
-                "raw_ingredients": raw_text,
-                "analyzed_ingredients": analyze_text(raw_text)
-            }
+    # TIER 2: Live Open Food Facts API
+    prod = _fetch_off_product(clean_code, api_v2=False)
+    if prod is not None:
+        raw_text = str(prod.get("ingredients_text") or "")
+        return {
+            "barcode": clean_code,
+            "product_name": str(prod.get("product_name") or "Unknown Product"),
+            "brands": str(prod.get("brands") or "Unknown Brand"),
+            "data_source": "Open Food Facts Live API",
+            "raw_ingredients": raw_text,
+            "analyzed_ingredients": analyze_text(raw_text),
+        }
 
     raise HTTPException(status_code=404, detail="Product not found in local or global database")
 
 
-# One-Step Barcode Scan + Full Phase 2 Health Profile Analysis
 @app.get("/scan-and-analyze/{barcode}")
 def scan_and_analyze_barcode(
     barcode: str,
@@ -221,6 +418,9 @@ def scan_and_analyze_barcode(
     allergens: List[str] = Query(default=[]),
 ):
     clean_code = barcode.strip()
+    if not clean_code:
+        raise HTTPException(status_code=400, detail="Barcode cannot be empty")
+
     product_name = "Unknown Product"
     brands = "Unknown Brand"
     data_source = ""
@@ -232,31 +432,24 @@ def scan_and_analyze_barcode(
     match = df[df["code"] == clean_code]
     if not match.empty:
         product = match.iloc[0]
-        product_name = str(product.get("product_name", "Unknown Product"))
-        brands = str(product.get("brands", "Unknown Brand"))
-        raw_text = str(product.get("ingredients_text", ""))
+        product_name = str(product.get("product_name") or "Unknown Product")
+        brands = str(product.get("brands") or "Unknown Brand")
+        raw_text = str(product.get("ingredients_text") or "")
         data_source = "Local Indian FMCG Database"
 
-    # 2. Query Open Food Facts for full nutrition & serving size (or fallback if not in CSV)
-    try:
-        url = f"https://world.openfoodfacts.org/api/v2/product/{clean_code}.json"
-        response = requests.get(url, headers={"User-Agent": "NutriParse-India/1.0"}, timeout=5)
-        if response.status_code == 200:
-            data = response.json()
-            if data.get("status") == 1:
-                prod = data.get("product", {})
-                if not data_source:
-                    product_name = prod.get("product_name", "Unknown Product")
-                    brands = prod.get("brands", "Unknown Brand")
-                    raw_text = prod.get("ingredients_text", "")
-                    data_source = "Open Food Facts Live API"
-                else:
-                    data_source = "Local Indian FMCG + OFF Nutrition"
-                if prod.get("serving_size"):
-                    serving_size = str(prod.get("serving_size"))
-                nutrition_dict = extract_off_nutrition(prod.get("nutriments", {}))
-    except Exception:
-        pass
+    # 2. Query Open Food Facts for full nutrition & serving size
+    prod = _fetch_off_product(clean_code, api_v2=True)
+    if prod is not None:
+        if not data_source:
+            product_name = str(prod.get("product_name") or "Unknown Product")
+            brands = str(prod.get("brands") or "Unknown Brand")
+            raw_text = str(prod.get("ingredients_text") or "")
+            data_source = "Open Food Facts Live API"
+        else:
+            data_source = "Local Indian FMCG + OFF Nutrition"
+        if prod.get("serving_size"):
+            serving_size = str(prod["serving_size"])
+        nutrition_dict = extract_off_nutrition(prod.get("nutriments", {}))
 
     if not data_source:
         raise HTTPException(status_code=404, detail="Product not found in local or global database")
@@ -297,13 +490,11 @@ def scan_and_analyze_barcode(
     }
 
 
-# Bulk OCR text analysis endpoint
 @app.post("/analyze-label", response_model=List[IngredientSchema])
 def analyze_full_label(payload: LabelRequest):
     return analyze_text(payload.raw_ingredients)
 
 
-# Phase 2: Nutrition Normalization + Profile-Aware Rule Engine
 @app.post("/analyze")
 def analyze_product_comprehensive(payload: FullAnalysisRequest):
     detected_ingredients = analyze_text(payload.ingredients_text)
@@ -336,67 +527,70 @@ def analyze_product_comprehensive(payload: FullAnalysisRequest):
     }
 
 
-# TIER 3: Groq Fallback + Auto-Caching into ingredients.json
 @app.get("/explain-unknown/{ingredient_name}", response_model=IngredientSchema)
 def explain_unknown_ingredient(ingredient_name: str):
-    clean_query = ingredient_name.strip().lower()
-
-    # Return cached entry immediately if already in ingredients.json
-    for item in INGREDIENT_DB:
-        if clean_query == item["canonical_name"].lower() or clean_query in [a.lower() for a in item["aliases"]]:
-            return item
-
-    if not os.environ.get("GROQ_API_KEY"):
-        raise HTTPException(status_code=500, detail="GROQ_API_KEY not found in environment variables")
-
-    prompt = f"""
-    You are a food science and FSSAI regulatory assistant for an Indian FMCG ingredient scanner app.
-    Analyze the following packaged food ingredient or additive: "{ingredient_name}".
-
-    Provide an accurate, plain-English breakdown tailored to Indian food labels (INS/E-codes, FSSAI rules).
-    Rules for the fields:
-- id: lowercase snake_case version of canonical_name (e.g., "xanthan_gum")
-- aliases: include lowercase variations, INS code, and E-code if applicable, plus "{clean_query}"
-- additive_code: INS or E-code if applicable (e.g., "INS 415 / E415"), otherwise "N/A"
-- safety_note: Concise, objective health/safety summary in plain English
-- source_title: Reference FSSAI, Codex Alimentarius, or ICMR where applicable
-- source_url: Leave as "" if you do not have an exact verified URL
-- last_verified: "2026-12-02"
-- evidence_status: Always set this to "ai_generated"
-    """
-
-    try:
-        completion = groq_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Respond strictly with valid JSON matching the requested schema.",
-                },
-                {
-                    "role": "user",
-                    "content": prompt,
-                },
-            ],
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "ingredient_schema",
-                    "strict": True,
-                    "schema": _strict_json_schema(IngredientSchema),
-                },
-            },
-            temperature=0.2,
+    clean_query = re.sub(r"\s+", " ", ingredient_name.strip().lower())
+    if not clean_query or len(clean_query) > 80:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a valid ingredient name or INS/E-code.",
         )
-        content = completion.choices[0].message.content
-        validated = IngredientSchema.model_validate_json(content)
-        new_entry = validated.model_dump()
 
-        # Save the newly generated ingredient to memory and ingredients.json
-        INGREDIENT_DB.append(new_entry)
-        with open(INGREDIENTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(INGREDIENT_DB, f, indent=2, ensure_ascii=False)
+    # 1. Check local ingredients.json / INGREDIENT_DB first
+    local_match = _find_in_local_db(clean_query)
+    if local_match is not None:
+        return local_match
 
-        return new_entry
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Groq generation failed: {str(e)}")
+    # 2. Not in local JSON -> use LLM fallback
+    try:
+        llm_res = _call_groq_for_ingredient(ingredient_name.strip(), clean_query)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"[Groq Lookup Error] {repr(exc)}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"AI ingredient lookup is temporarily unavailable ({type(exc).__name__}). Please try again.",
+        )
+
+    # 3. Wrong ingredient / no info -> clear message
+    if not llm_res.is_valid_ingredient or not llm_res.canonical_name.strip():
+        raise HTTPException(
+            status_code=404,
+            detail=llm_res.not_found_message.strip()
+            or f"No ingredient information found for '{ingredient_name}'. Please check the spelling or INS/E-code.",
+        )
+
+    slug_id = re.sub(r"[^a-z0-9]+", "_", llm_res.id.strip().lower()).strip("_")
+    if not slug_id:
+        slug_id = re.sub(r"[^a-z0-9]+", "_", llm_res.canonical_name.strip().lower()).strip("_") or "ai_ingredient"
+
+    aliases = list(
+        dict.fromkeys(
+            [a.strip().lower() for a in llm_res.aliases if isinstance(a, str) and a.strip()]
+            + [clean_query, llm_res.canonical_name.strip().lower()]
+        )
+    )
+
+    new_entry = IngredientSchema(
+        id=slug_id,
+        canonical_name=llm_res.canonical_name.strip(),
+        aliases=aliases,
+        additive_code=(llm_res.additive_code or "N/A").strip(),
+        category=(llm_res.category or "Food Ingredient").strip(),
+        common_name=(llm_res.common_name or llm_res.canonical_name).strip(),
+        function=(llm_res.function or "Used in food formulations").strip(),
+        safety_note=(llm_res.safety_note or "No specific safety warning noted.").strip(),
+        conditions_or_limits=(llm_res.conditions_or_limits or "General food use").strip(),
+        source_title=(llm_res.source_title or "FSSAI / Food Science Reference").strip(),
+        source_url=(llm_res.source_url or "").strip(),
+        last_verified=(llm_res.last_verified or "2026-12-02").strip(),
+        evidence_status="ai_generated",
+    ).model_dump()
+
+    with _db_lock:
+        if not any(item.get("id") == new_entry["id"] for item in INGREDIENT_DB):
+            INGREDIENT_DB.append(new_entry)
+        _save_to_writable_cache(new_entry)
+
+    return new_entry
